@@ -26,8 +26,13 @@ import (
 	"testing"
 	"time"
 
+	eventtypes "github.com/containerd/containerd/api/events"
+	"github.com/containerd/containerd/v2/core/events"
+	"github.com/containerd/containerd/v2/pkg/filters"
+	"github.com/containerd/typeurl/v2"
 	"github.com/moby/moby/api/types/container"
 	runtimespec "github.com/opencontainers/runtime-spec/specs-go"
+	"google.golang.org/protobuf/types/known/anypb"
 
 	"github.com/stretchr/testify/require"
 )
@@ -798,4 +803,130 @@ func TestCRIRuntimeWrapperSweepCache(t *testing.T) {
 	wrapper.sweepCache()
 
 	require.Equal(t, map[string]string{"used": "/used/rootfs"}, wrapper.rootfsCache)
+}
+
+// sequencingRuntimeService returns a fixed sequence of container statuses per
+// container ID, to simulate the CRI state lagging behind the task start event.
+type sequencingRuntimeService struct {
+	*fakeCRIAdapterRuntimeService
+	statusSeq map[string][]*CriContainerStatusResponse
+	calls     map[string]int
+}
+
+func (s *sequencingRuntimeService) ContainerStatus(_ context.Context, containerID string, _ bool) (*CriContainerStatusResponse, error) {
+	seq := s.statusSeq[containerID]
+	i := s.calls[containerID]
+	s.calls[containerID]++
+	if i >= len(seq) {
+		return &CriContainerStatusResponse{}, nil
+	}
+	return seq[i], nil
+}
+
+func TestCRIRuntimeWrapperHandleTaskStart(t *testing.T) {
+	created := newCRIContainerStatusResponse(t, "c1", ContainerStateContainerCreated, "c1", "repo/app:v1", "sha256:c1", nil, containerdContainerInfo{SandboxID: "sb1"})
+	running := newCRIContainerStatusResponse(t, "c1", ContainerStateContainerRunning, "c1", "repo/app:v1", "sha256:c1", nil, containerdContainerInfo{SandboxID: "sb1", Pid: uint32(os.Getpid())})
+	sandboxLabels := &CriPodSandboxStatusResponse{Status: &CriPodSandboxStatus{Labels: map[string]string{"team": "observability"}}}
+
+	newWrapper := func(seq []*CriContainerStatusResponse) (*CRIRuntimeWrapper, *sequencingRuntimeService) {
+		service := &sequencingRuntimeService{
+			fakeCRIAdapterRuntimeService: &fakeCRIAdapterRuntimeService{
+				sandboxStatuses: map[string]*CriPodSandboxStatusResponse{"sb1": sandboxLabels},
+			},
+			statusSeq: map[string][]*CriContainerStatusResponse{"c1": seq},
+			calls:     make(map[string]int),
+		}
+		wrapper := newCRIAdapterTestWrapper(t, service.fakeCRIAdapterRuntimeService)
+		wrapper.client = &RuntimeServiceClient{service: service}
+		return wrapper, service
+	}
+
+	// the CRI state is updated right after the event: the first read sees created
+	// and must not be cached, the retry sees running
+	wrapper, service := newWrapper([]*CriContainerStatusResponse{created, running})
+	wrapper.handleTaskStart("c1")
+
+	require.Equal(t, 2, service.calls["c1"])
+	require.Contains(t, wrapper.containers, "c1")
+	require.Equal(t, ContainerStateContainerRunning, wrapper.containers["c1"].State)
+	require.True(t, wrapper.containerHistory["c1"])
+	require.Contains(t, wrapper.containerCenter.containerMap, "c1")
+	require.Equal(t, "observability", wrapper.containerCenter.containerMap["c1"].K8SInfo.Labels["team"])
+
+	// a container that stays created is left to the periodic sync
+	wrapper, service = newWrapper([]*CriContainerStatusResponse{created, created, created})
+	wrapper.handleTaskStart("c1")
+
+	require.Equal(t, containerStartMaxRetries, service.calls["c1"])
+	require.NotContains(t, wrapper.containers, "c1")
+	require.NotContains(t, wrapper.containerHistory, "c1")
+	require.NotContains(t, wrapper.containerCenter.containerMap, "c1")
+}
+
+func TestCRIRuntimeWrapperHandleContainerdEvent(t *testing.T) {
+	wrapper := newCRIAdapterTestWrapper(t, &fakeCRIAdapterRuntimeService{})
+	for _, id := range []string{"c-exit", "c-delete"} {
+		wrapper.containers[id] = &innerContainerInfo{State: ContainerStateContainerRunning, Pid: os.Getpid(), Name: id, Status: ContainerStatusRunning}
+		wrapper.containerCenter.containerMap[id] = &DockerInfoDetail{
+			ContainerInfo: container.InspectResponse{
+				ID:     id,
+				State:  &container.State{Status: ContainerStatusRunning},
+				Config: &container.Config{},
+			},
+			lastUpdateTime: time.Now(),
+		}
+	}
+
+	// exec process exit/delete must not remove the running container
+	for topic, evt := range map[string]interface{}{
+		"/tasks/exit":   &eventtypes.TaskExit{ContainerID: "c-exit", ID: "exec-1"},
+		"/tasks/delete": &eventtypes.TaskDelete{ContainerID: "c-exit", ID: "exec-1"},
+	} {
+		execPayload, execErr := typeurl.MarshalAny(evt)
+		require.NoError(t, execErr)
+		wrapper.handleContainerdEvent(&events.Envelope{Topic: topic, Event: execPayload})
+		require.Contains(t, wrapper.containers, "c-exit")
+		require.False(t, wrapper.containerCenter.containerMap["c-exit"].deleteFlag)
+	}
+
+	payload, err := typeurl.MarshalAny(&eventtypes.TaskExit{ContainerID: "c-exit", ID: "c-exit"})
+	require.NoError(t, err)
+	wrapper.handleContainerdEvent(&events.Envelope{Topic: "/tasks/exit", Event: payload})
+	require.NotContains(t, wrapper.containers, "c-exit")
+	require.True(t, wrapper.containerCenter.containerMap["c-exit"].deleteFlag)
+
+	payload, err = typeurl.MarshalAny(&eventtypes.TaskDelete{ContainerID: "c-delete", ID: "c-delete"})
+	require.NoError(t, err)
+	wrapper.handleContainerdEvent(&events.Envelope{Topic: "/tasks/delete", Event: payload})
+	require.NotContains(t, wrapper.containers, "c-delete")
+	require.True(t, wrapper.containerCenter.containerMap["c-delete"].deleteFlag)
+
+	// events of untracked containers (e.g. sandbox tasks) are ignored
+	payload, err = typeurl.MarshalAny(&eventtypes.TaskExit{ContainerID: "sandbox-1"})
+	require.NoError(t, err)
+	wrapper.handleContainerdEvent(&events.Envelope{Topic: "/tasks/exit", Event: payload})
+
+	// task start for a container that is not a CRI container is ignored as well
+	payload, err = typeurl.MarshalAny(&eventtypes.TaskStart{ContainerID: "sandbox-1"})
+	require.NoError(t, err)
+	wrapper.handleContainerdEvent(&events.Envelope{Topic: "/tasks/start", Event: payload})
+	require.Empty(t, wrapper.containers)
+
+	// malformed payloads and empty envelopes must not panic
+	wrapper.handleContainerdEvent(&events.Envelope{Topic: "/tasks/exit", Event: &anypb.Any{TypeUrl: "containerd.events.TaskExit", Value: []byte("garbage")}})
+	wrapper.handleContainerdEvent(&events.Envelope{Topic: "/tasks/exit"})
+	require.Empty(t, wrapper.containers)
+}
+
+func TestContainerdEventFilter(t *testing.T) {
+	filter, err := filters.ParseAll(containerdEventFilter)
+	require.NoError(t, err)
+	match := func(ns, topic string) bool {
+		return filter.Match(&events.Envelope{Namespace: ns, Topic: topic})
+	}
+	require.True(t, match("k8s.io", "/tasks/start"))
+	require.True(t, match("k8s.io", "/tasks/exit"))
+	require.True(t, match("k8s.io", "/tasks/delete"))
+	require.False(t, match("k8s.io", "/tasks/create"))
+	require.False(t, match("moby", "/tasks/start"))
 }

@@ -76,6 +76,7 @@ LoongCollector 启动时会加载**实例级**系统参数配置文件，用于�
 | ----------------------- |--------|------------------------------------------------------------------------------------------------------------|
 | `CONTAINERD_SOCK_PATH`       | String | 自定义containerd sock路径，非必选。默认为/run/containerd/containerd.sock。自定义取值可以通过查看/etc/containerd/config.toml grpc.address字段获取。 |
 | `CONTAINERD_STATE_DIR` | String | 自定义containerd 数据目录，非必选。自定义取值可以通过查看/etc/containerd/config.toml state字段获取。                                             |
+| `enable_containerd_event_listener` | Bool | 是否开启 containerd 事件监听，用于实时感知容器的启动与退出，默认 false。开启后仍保留周期性轮询作为兜底。 |
 | `LOGTAIL_LOG_LEVEL` | String |  用于控制主进程（日志路径中可能仍包含历史分段名 `ilogtail`）与 Golang 插件的日志等级，支持 trace、debug、info、warning、error、fatal 等通用等级。|
 
 > 因为 Kubernetes 本身自带资源限制能力，若将 **LoongCollector** 部署到集群中并希望主要依赖 Pod 的 CPU/内存配额而不使用本进程的软限制熔断，可将 `cpu_usage_limit` 与 `mem_usage_limit` 设为很大值（例如 `99999999`），以弱化实例级熔断触发。

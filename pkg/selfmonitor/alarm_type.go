@@ -64,6 +64,7 @@ const (
 	ConnectCriRuntimeAlarm              AlarmType = "CONNECT_CRI_RUNTIME_ALARM"
 	ContainerCenterAlarm                AlarmType = "CONTAINER_CENTER_ALARM"
 	ContainerdClientAlarm               AlarmType = "CONTAINERD_CLIENT_ALARM"
+	ContainerdEventAlarm                AlarmType = "CONTAINERD_EVENT_ALARM"
 	ConvertAlarm                        AlarmType = "CONVERT_ALARM"
 	CopyLogAlarm                        AlarmType = "COPY_LOG_ALARM"
 	CreateContainerdInfoAlarm           AlarmType = "CREATE_CONTAINERD_INFO_ALARM"

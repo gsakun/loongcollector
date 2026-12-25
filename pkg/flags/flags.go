@@ -120,6 +120,7 @@ var (
 	SelfEnvConfigFlag bool
 
 	EnableContainerdUpperDirDetect = flag.Bool("enable_containerd_upper_dir_detect", false, "if enable containerd upper dir detect when locating rootfs")
+	EnableContainerdEventListener  = flag.Bool("enable_containerd_event_listener", false, "if enable containerd event listener to discover container lifecycle changes in real time")
 	FlusherConfig                  = flag.String("flusher", "./default_flusher.json", "the default flusher configuration for Go pipelines without an explicit flusher.")
 	AutoProfile                    = flag.Bool("prof-auto", true, "auto dump prof file when prof-flag is open.")
 	HTTPProfFlag                   = flag.Bool("prof-flag", false, "http pprof flag.")
@@ -332,6 +333,7 @@ func init() {
 	_ = util.InitFromEnvBool("ALICLOUD_LOG_PLUGIN_ENV_CONFIG", DockerConfigPluginInitFlag, *DockerConfigPluginInitFlag)
 
 	_ = util.InitFromEnvBool("enable_containerd_upper_dir_detect", EnableContainerdUpperDirDetect, *EnableContainerdUpperDirDetect)
+	_ = util.InitFromEnvBool("enable_containerd_event_listener", EnableContainerdEventListener, *EnableContainerdEventListener)
 	_ = util.InitFromEnvBool("LOGTAIL_DEBUG_FLAG", HTTPProfFlag, *HTTPProfFlag)
 	_ = util.InitFromEnvBool("LOGTAIL_AUTO_PROF", AutoProfile, *AutoProfile)
 	_ = util.InitFromEnvBool("LOGTAIL_HTTP_LOAD_CONFIG", HTTPLoadFlag, *HTTPLoadFlag)

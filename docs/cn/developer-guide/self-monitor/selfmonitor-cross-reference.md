@@ -669,6 +669,7 @@ Processor 入口由接收 Input 数据的一侧计数。原生文件输入在分
 | `ConnectCriRuntimeAlarm` | `CONNECT_CRI_RUNTIME_ALARM` | 连接 CRI 运行时失败 |
 | `ContainerCenterAlarm` | `CONTAINER_CENTER_ALARM` | 容器中心异常 |
 | `ContainerdClientAlarm` | `CONTAINERD_CLIENT_ALARM` | Containerd 客户端异常 |
+| `ContainerdEventAlarm` | `CONTAINERD_EVENT_ALARM` | Containerd 事件监听异常 |
 | `ConvertAlarm` | `CONVERT_ALARM` | 数据转换异常 |
 | `CopyLogAlarm` | `COPY_LOG_ALARM` | 日志复制异常 |
 | `CreateContainerdInfoAlarm` | `CREATE_CONTAINERD_INFO_ALARM` | 创建 Containerd 信息失败 |

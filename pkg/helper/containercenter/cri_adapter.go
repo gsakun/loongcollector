@@ -21,11 +21,15 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
 
+	eventtypes "github.com/containerd/containerd/api/events"
 	containerd "github.com/containerd/containerd/v2/client"
+	"github.com/containerd/containerd/v2/core/events"
+	"github.com/containerd/typeurl/v2"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/storage"
 	runtimespec "github.com/opencontainers/runtime-spec/specs-go"
@@ -38,6 +42,19 @@ import (
 const (
 	maxMsgSize            = 1024 * 1024 * 16
 	defaultContextTimeout = time.Second * 10
+
+	// containerd task events that mark a container lifecycle change. The fields of
+	// one filter are ANDed; events of other namespaces (moby, buildkit) are skipped.
+	containerdEventFilter = `namespace=="k8s.io",topic~="/tasks/start|/tasks/exit|/tasks/delete"`
+	// label set by containerd CRI on every task it creates, its value is either
+	// "container" or "sandbox"
+	criContainerKindLabel = "io.cri-containerd.kind"
+	criContainerKindValue = "container"
+	// containerd emits the task start event before updating the container state in
+	// the CRI store, so the first reads after the event may still report the
+	// container as created
+	containerStartMaxRetries  = 3
+	containerStartRetryPeriod = time.Millisecond * 100
 )
 
 var criRuntimeWrapper *CRIRuntimeWrapper
@@ -72,10 +89,12 @@ type containerdKeyValue struct {
 }
 
 type CRIRuntimeWrapper struct {
-	containerCenter *ContainerCenter
-	nativeClient    *containerd.Client
-	client          *RuntimeServiceClient
-	runtimeInfo     CriVersionInfo
+	containerCenter      *ContainerCenter
+	nativeClient         *containerd.Client
+	enableUpperDirDetect bool
+	enableEventListener  bool
+	client               *RuntimeServiceClient
+	runtimeInfo          CriVersionInfo
 
 	containersLock sync.Mutex
 
@@ -114,7 +133,7 @@ func NewCRIRuntimeWrapper(containerCenter *ContainerCenter) (*CRIRuntimeWrapper,
 	}
 
 	var containerdClient *containerd.Client
-	if *flags.EnableContainerdUpperDirDetect {
+	if *flags.EnableContainerdUpperDirDetect || *flags.EnableContainerdEventListener {
 		containerdClient, err = containerd.New(containerdUnixSocket, containerd.WithDefaultNamespace("k8s.io"))
 		if err == nil {
 			ctx, cancel := getContextWithTimeout(defaultContextTimeout)
@@ -131,6 +150,8 @@ func NewCRIRuntimeWrapper(containerCenter *ContainerCenter) (*CRIRuntimeWrapper,
 		containerCenter:        containerCenter,
 		client:                 client,
 		nativeClient:           containerdClient,
+		enableUpperDirDetect:   *flags.EnableContainerdUpperDirDetect,
+		enableEventListener:    containerdClient != nil && *flags.EnableContainerdEventListener,
 		runtimeInfo:            client.info,
 		containers:             make(map[string]*innerContainerInfo),
 		containerHistory:       make(map[string]bool),
@@ -428,10 +449,25 @@ func (cw *CRIRuntimeWrapper) syncContainers() error {
 }
 
 func (cw *CRIRuntimeWrapper) fetchOne(containerID string) error {
+	_, err := cw.fetchOneLocked(containerID)
+	return err
+}
+
+// fetchOneLocked refreshes the metadata of a single container.
+// The caller must hold cw.containersLock.
+func (cw *CRIRuntimeWrapper) fetchOneLocked(containerID string) (CriContainerState, error) {
 	logger.Debug(context.Background(), "trigger fetchOne")
-	dockerContainer, sandboxID, status, err := cw.createContainerInfo(containerID)
+	dockerContainer, sandboxID, state, err := cw.createContainerInfo(containerID)
 	if err != nil {
-		return err
+		return state, err
+	}
+
+	// A container that is neither running nor exited (e.g. still created, as the
+	// CRI state is updated after the containerd task start event) must not be
+	// cached, otherwise its stale state would never be refreshed by syncContainers.
+	if state != ContainerStateContainerRunning && state != ContainerStateContainerExited {
+		logger.Debugf(context.Background(), "container %s is in state %v, wait for the next sync", containerID, state)
+		return state, nil
 	}
 
 	cw.wrapperK8sInfoByID(sandboxID, dockerContainer)
@@ -447,12 +483,12 @@ func (cw *CRIRuntimeWrapper) fetchOne(containerID string) error {
 	cw.containerCenter.updateContainer(containerID, dockerContainer)
 	cw.containerHistory[containerID] = true
 	cw.containers[containerID] = &innerContainerInfo{
-		status,
+		state,
 		dockerContainer.ContainerInfo.State.Pid,
 		dockerContainer.ContainerInfo.Name,
 		dockerContainer.Status(),
 	}
-	return nil
+	return state, nil
 }
 
 func (cw *CRIRuntimeWrapper) wrapperK8sInfoByID(sandboxID string, detail *DockerInfoDetail) {
@@ -588,7 +624,7 @@ func (cw *CRIRuntimeWrapper) lookupContainerRootfsAbsDir(info container.InspectR
 func (cw *CRIRuntimeWrapper) getContainerUpperDir(containerid, snapshotter string) string {
 	// For Containerd
 
-	if cw.nativeClient == nil {
+	if cw.nativeClient == nil || !cw.enableUpperDirDetect {
 		return ""
 	}
 
@@ -619,6 +655,158 @@ func (cw *CRIRuntimeWrapper) getContainerUpperDir(containerid, snapshotter strin
 		}
 	}
 	return ""
+}
+
+// criRuntimeRecover keeps a panic in the container discovery goroutine from
+// crashing the whole process, matching containerCenterRecover for docker.
+func criRuntimeRecover() {
+	if err := recover(); err != nil {
+		trace := make([]byte, 2048)
+		runtime.Stack(trace, true)
+		logger.Critical(context.Background(), selfmonitor.PluginRuntimeAlarm, "cri runtime wrapper runtime error", err, "stack", string(trace))
+	}
+}
+
+// containerdEventListener subscribes to containerd task events so that container
+// start and exit are noticed without waiting for the next syncContainers tick.
+// The periodic sync is kept as the source of truth and as a fallback.
+func (cw *CRIRuntimeWrapper) containerdEventListener() {
+	errorCount := 0
+	defer criRuntimeRecover()
+	timer := time.NewTimer(EventListenerTimeout)
+	defer timer.Stop()
+	for {
+		logger.Info(context.Background(), "containerd event listener", "start")
+		ctx, cancel := context.WithCancel(context.Background())
+		eventsCh, errorsCh := cw.nativeClient.Subscribe(ctx, containerdEventFilter)
+		breakFlag := false
+		for !breakFlag {
+			timer.Reset(EventListenerTimeout)
+			select {
+			case <-cw.stopCh:
+				cancel()
+				return
+			case event, ok := <-eventsCh:
+				if !ok {
+					logger.Criticalf(context.Background(), selfmonitor.ContainerdEventAlarm, "containerd event listener stop")
+					errorCount++
+					breakFlag = true
+					continue
+				}
+				errorCount = 0
+				cw.safeHandleContainerdEvent(event)
+			case err := <-errorsCh:
+				logger.Warningf(context.Background(), selfmonitor.ContainerdEventAlarm, "containerd event listener error: %v", err)
+				errorCount++
+				breakFlag = true
+			case <-timer.C:
+				logger.Warningf(context.Background(), selfmonitor.ContainerdEventAlarm, "no containerd event in 1 hour. Reset event listener")
+				breakFlag = true
+			}
+		}
+		cancel()
+		wait := time.Second * 10
+		if errorCount > 30 {
+			wait = time.Second * 300
+		}
+		select {
+		case <-cw.stopCh:
+			return
+		case <-time.After(wait):
+		}
+	}
+}
+
+// safeHandleContainerdEvent isolates a panic to a single event, so one bad
+// event cannot kill the listener for the rest of the process lifetime.
+func (cw *CRIRuntimeWrapper) safeHandleContainerdEvent(envelope *events.Envelope) {
+	defer criRuntimeRecover()
+	cw.handleContainerdEvent(envelope)
+}
+
+func (cw *CRIRuntimeWrapper) handleContainerdEvent(envelope *events.Envelope) {
+	if envelope == nil || envelope.Event == nil {
+		return
+	}
+	evt, err := typeurl.UnmarshalAny(envelope.Event)
+	if err != nil {
+		// an event type unknown to this binary must not stop the listener
+		logger.Warningf(context.Background(), selfmonitor.ContainerdEventAlarm,
+			"failed to unmarshal containerd event, topic: %s, error: %v", envelope.Topic, err)
+		return
+	}
+	switch e := evt.(type) {
+	case *eventtypes.TaskStart:
+		// sandbox tasks share the same topics, only CRI containers are collected
+		if cw.isCRIContainer(e.GetContainerID()) {
+			cw.handleTaskStart(e.GetContainerID())
+		}
+	case *eventtypes.TaskExit:
+		// exec processes (kubectl exec, exec probes) emit the same topic with
+		// their own ID, only the init process exit means the container stopped
+		if e.GetID() == e.GetContainerID() {
+			cw.markContainerRemoved(e.GetContainerID())
+		}
+	case *eventtypes.TaskDelete:
+		if e.GetID() == e.GetContainerID() {
+			cw.markContainerRemoved(e.GetContainerID())
+		}
+	default:
+		logger.Debugf(context.Background(), "containerd event listener ignores event, topic: %s", envelope.Topic)
+	}
+}
+
+// isCRIContainer tells whether the task belongs to a CRI container instead of a
+// pod sandbox. Only called on task start, when the container record must exist.
+func (cw *CRIRuntimeWrapper) isCRIContainer(containerID string) bool {
+	if cw.nativeClient == nil {
+		return false
+	}
+	ctx, cancel := getContextWithTimeout(defaultContextTimeout)
+	defer cancel()
+	info, err := cw.nativeClient.ContainerService().Get(ctx, containerID)
+	if err != nil {
+		logger.Debugf(context.Background(), "containerd event listener cannot get container %s, error: %v", containerID, err)
+		return false
+	}
+	return info.Labels[criContainerKindLabel] == criContainerKindValue
+}
+
+// handleTaskStart refreshes a newly started container. As containerd emits the
+// event before updating the CRI container state, retry a few times before giving
+// up and letting syncContainers pick the container up.
+func (cw *CRIRuntimeWrapper) handleTaskStart(containerID string) {
+	for i := 0; i < containerStartMaxRetries; i++ {
+		if i > 0 {
+			time.Sleep(containerStartRetryPeriod)
+		}
+		cw.containersLock.Lock()
+		state, err := cw.fetchOneLocked(containerID)
+		cw.containersLock.Unlock()
+		if err != nil {
+			// the container may already be gone, e.g. removed before the event is handled
+			logger.Debugf(context.Background(), "containerd event listener failed to fetch container %s, error: %v", containerID, err)
+			return
+		}
+		// exited means the container is already cached, only created needs a retry
+		if state == ContainerStateContainerRunning || state == ContainerStateContainerExited {
+			return
+		}
+	}
+}
+
+// markContainerRemoved marks a container as stopped once its task exited. Only
+// containers present in the local snapshot are handled, so sandbox tasks, tasks
+// created before startup and duplicated events are ignored without any CRI call.
+func (cw *CRIRuntimeWrapper) markContainerRemoved(containerID string) {
+	cw.containersLock.Lock()
+	defer cw.containersLock.Unlock()
+	if _, ok := cw.containers[containerID]; !ok {
+		return
+	}
+	logger.Debugf(context.Background(), "containerd event listener removes container %s", containerID)
+	delete(cw.containers, containerID)
+	cw.containerCenter.markRemove(containerID)
 }
 
 func init() {

@@ -93,6 +93,10 @@ func (c *ContainerDiscoverManager) StartSyncContainers() {
 	if c.enableCRIDiscover {
 		logger.Debug(context.Background(), "discover manager start sync containers goroutine", "cri")
 		go criRuntimeWrapper.loopSyncContainers()
+		if criRuntimeWrapper.enableEventListener {
+			logger.Info(context.Background(), "discover manager start containerd event listener goroutine")
+			go criRuntimeWrapper.containerdEventListener()
+		}
 	}
 	if c.enableStaticDiscover {
 		logger.Debug(context.Background(), "discover manager start sync containers goroutine", "static")
